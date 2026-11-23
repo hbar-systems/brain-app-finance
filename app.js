@@ -1,160 +1,246 @@
-/* Finance: what the brain spends, read from the world's ops/finance/finance.json. Created 2026-10-25.
-   Read-only: no memory writes, no model calls, no permissions. Fixed per month, this week per post
-   against its cap (HALT states), running compute by the hour, the last ten ledger lines, harmonics. */
+/* Finance board: money, harmonics and tokens on one screen. Created 2026-11-23 (FINANCE-BOARD-1, hbar:
+   "all brains need to have like a finance board and this introduces all 3 systems: usd/eur/yuan |
+   harmonics | tokens"). Replaces the 0.1.0 page; the box spend it showed lives on in box.js, drawn
+   under the board only where the world's finance.json loads.
+
+   Money: the owner's own lines and imported statements, in their own currencies, kept in the app's
+   own store (the console keeps it per app; nothing is sent anywhere), plus payments recorded through
+   the record door ("recorded, paid by hand"). Harmonics: standing and signed receipts from this
+   brain's own ledger. Tokens: the reasoner's meter, and the four-cost ledger's figures where the box
+   has one. One line beneath: this week's cost and yield, each in its own unit, never converted.
+   Bridge: harmonics.read, meter.read, records.read (permission ledgers.read), ui.open, chat.ask. */
 (function () {
   'use strict'
-  var h = BF.h
-  // Where the file is. The world's copy is served by the console's raw file route on the same host
-  // (the app shim sends the login). Consoles since 2026-10-16 refuse app frames on /cc, so the app
-  // tries a copy beside itself first (brain-apps/finance/finance.json, which the app lane allows),
-  // then the console route, then the last copy kept on this device, then a file dropped by hand.
-  var WORLD = '/home/hands/world/ops/finance/finance.json'
-  var SOURCES = [
-    { name: 'the copy beside the app', url: './finance.json' },
-    { name: 'the console', url: '/cc/files/raw' + WORLD },
-  ]
-  var KEY = 'finance.data'
+  var h = BF.h, F = window.FinBoard, X = window.FinText
+  var KEY = 'finance.lines', LANG_KEY = 'finance.lang', CUR_KEY = 'finance.currency'
+  var CURRENCIES = ['USD', 'EUR', 'CNY']
+  var lang = X.pick(BF.store(LANG_KEY, null) || (navigator.languages && navigator.languages[0]) || navigator.language)
+  function t(k, v) { return X.t(lang, k, v) }
 
-  // ---- numbers and words ----
-  function num(x) { var n = Number(x); return isFinite(n) && x !== null && x !== '' ? n : null }
-  function eur(x) { var n = num(x); return n === null ? '–' : 'EUR ' + n.toFixed(2) }
-  function hours(x) { var n = num(x); return n === null ? '' : n.toFixed(1) + ' h' }
-  function money(x, cur) { var n = num(x); return n === null ? '–' : (cur || 'EUR') + ' ' + n.toFixed(2) }
-  // The file names a field one way in the spec and another in scripts/finance.py; take the first present.
-  function pick(o) { for (var i = 1; i < arguments.length; i++) { var v = (o || {})[arguments[i]]; if (v !== undefined && v !== null && v !== '') return v } return null }
-  function sum(list) { var keys = Array.prototype.slice.call(arguments, 1); return (list || []).reduce(function (a, r) { return a + (num(pick.apply(null, [r].concat(keys))) || 0) }, 0) }
-  function isHalt(row) { return /^halt/i.test(String(row.state || '')) }
-  function shape(d) { return d && typeof d === 'object' && Array.isArray(d.fixed) && Array.isArray(d.variable_by_post) }
+  var state = { lines: BF.store(KEY, []) || [], pays: [], door: null, harm: null, harmErr: null, meter: null, meterErr: null, recErr: null, box: null, adding: false, importing: false }
+  if (!Array.isArray(state.lines)) state.lines = []
+  function saveLines() { BF.keep(KEY, state.lines) }
 
-  // ---- fetch: first source that answers with the right shape ----
-  function fetchFirst(list, errs) {
-    errs = errs || []
-    if (!list.length) return Promise.reject(errs)
-    var s = list.shift()
-    return fetch(s.url, { cache: 'no-store' })
-      .then(function (res) { if (!res.ok) throw new Error(s.name + ' answered ' + res.status); return res.json() })
-      .then(function (data) { if (!shape(data)) throw new Error(s.name + ' gave a file of another shape'); return { data: data, from: s.name } })
-      .catch(function (e) { errs.push(e.message || String(e)); return fetchFirst(list, errs) })
+  // ---- reading the brain ----
+  function why(e) {
+    if (!e) return ''
+    if (e.code === 'standalone') return t('not_attached')
+    if (e.code === 'permission_denied' || e.code === 'unknown_intent') return t('need_update')
+    return BF.say(e)
+  }
+  function readAll() {
+    var a = BF.ask('harmonics.read', {}).then(function (r) { state.harm = r; state.harmErr = null }, function (e) { state.harm = null; state.harmErr = e })
+    var b = BF.ask('meter.read', { window: '7d' }).then(function (r) { state.meter = r; state.meterErr = null }, function (e) { state.meter = null; state.meterErr = e })
+    var c = BF.ask('records.read', {}).then(function (r) { state.door = !!(r && r.exists); state.pays = F.payments((r && r.records) || []); state.recErr = null },
+      function (e) { state.door = null; state.pays = []; state.recErr = e })
+    var d = window.FinBox ? window.FinBox.load().then(function (r) { state.box = r }) : Promise.resolve()
+    return Promise.all([a, b, c, d]).then(draw)
   }
 
-  // ---- the views ----
-  function section(label, body) { return h('div.bf-section', h('p.bf-label', label), body) }
-
-  function fixedView(d) {
-    var rows = d.fixed || []
-    if (!rows.length) return BF.empty('No fixed lines. Monthly rent for boxes and storage appears here.')
-    var total = num(pick(d.totals, 'fixed_month_eur', 'fixed_eur_per_month')); if (total === null) total = sum(rows.filter(function (r) { return !r.currency || r.currency === 'EUR' }), 'eur_month', 'per_month')
-    return h('table.fin-table',
-      h('thead', h('tr', h('th', 'Item'), h('th', 'Provider'), h('th', 'Rate'), h('th', 'Since'), h('th.num', 'EUR / month'))),
-      h('tbody', rows.map(function (r) {
-        return h('tr', h('td', r.item || ''), h('td.dim', r.provider || ''), h('td.dim', r.rate || ''), h('td.dim.when', r.since || ''), h('td.num', money(pick(r, 'eur_month', 'per_month'), r.currency)))
-      })),
-      h('tfoot', h('tr', h('td', { colspan: 4 }, 'Total per month' + (rows.some(function (r) { return r.currency && r.currency !== 'EUR' }) ? ' (EUR lines only)' : '')), h('td.num', eur(total)))))
+  // ---- the money column ----
+  function amountSide(minor, cur) { return h('span.fb-amt' + (minor < 0 ? '.out' : '.in'), F.showAmount(minor, cur)) }
+  function addForm() {
+    var today = F.iso(new Date())
+    var date = BF.input({ placeholder: t('date'), value: today, label: t('date') })
+    var amount = BF.input({ placeholder: t('amount'), label: t('amount') })
+    var note = BF.input({ placeholder: t('note'), label: t('note') })
+    var dir = BF.chips({ options: [{ value: 'out', label: t('spent') }, { value: 'in', label: t('received') }], value: 'out' })
+    var last = BF.store(CUR_KEY, 'USD')
+    var other = BF.input({ placeholder: t('other') + ' (GBP, JPY...)', label: t('other') })
+    other.classList.add('fb-cur-other')
+    var cur = BF.chips({ options: CURRENCIES.map(function (c) { return { value: c, label: c } }).concat([{ value: '', label: t('other') }]),
+      value: CURRENCIES.indexOf(last) >= 0 ? last : '', onChange: function (v) { other.classList.toggle('bf-hidden', v !== '') } })
+    if (CURRENCIES.indexOf(last) >= 0) other.classList.add('bf-hidden'); else other.value = last
+    function save() {
+      var c = cur.value || String(other.value || '').trim().toUpperCase()
+      var day = F.parseDate(date.value), minor = F.parseAmount(amount.value, c)
+      if (!day || !F.okCurrency(c) || !minor) { BF.toast(t('bad_line'), true); return }
+      minor = Math.abs(minor) * (dir.value === 'out' ? -1 : 1)
+      var m = F.merge(state.lines, [F.line(day, minor, c, String(note.value || '').trim().slice(0, 160), 'hand')])
+      state.lines = m.lines; saveLines(); BF.keep(CUR_KEY, c); state.adding = false; draw()
+    }
+    amount.addEventListener('keydown', function (e) { if (e.key === 'Enter') save() })
+    note.addEventListener('keydown', function (e) { if (e.key === 'Enter') save() })
+    return h('div.fb-form',
+      h('div.fb-form-row', dir), h('div.fb-form-row', cur, other),
+      h('div.fb-form-row.two', date, amount), note,
+      h('div.bf-row', BF.button(t('save'), save, { primary: true, small: true }), BF.button(t('cancel'), function () { state.adding = false; draw() }, { ghost: true, small: true })))
   }
-
-  function postsView(d) {
-    var rows = d.variable_by_post || []
-    var t = d.totals || {}
-    if (!rows.length) return BF.empty('No posts with a weekly cap yet.')
-    var halted = rows.filter(isHalt).length
-    var list = h('ul.bf-list', rows.map(function (r) {
-      var cap = num(pick(r, 'cap_eur', 'weekly_cap_eur')), spent = num(pick(r, 'spent_week_eur', 'this_week_eur')) || 0, last = num(pick(r, 'spent_last_week_eur', 'last_week_eur'))
-      var halt = isHalt(r)
-      var pct = cap ? Math.min(100, spent / cap * 100) : 0
-      var bar = cap ? h('div.fin-bar', h('div.fin-fill', { style: { width: pct.toFixed(1) + '%' } }),
-        last !== null && last <= cap ? h('div.fin-mark', { style: { left: (last / cap * 100).toFixed(1) + '%' }, title: 'last week ' + eur(last) }) : null) : null
-      return h('li.bf-item' + (halt ? '.halt' : ''),
-        h('div.bf-item-main',
-          h('div.bf-row.between', h('p.bf-item-title', r.post || ''), h('span.bf-item-side', cap === null ? eur(spent) + ' / no cap' : eur(spent) + ' / ' + eur(cap))),
-          bar,
-          h('p.bf-item-meta', last === null ? 'no figure for last week' : 'last week ' + eur(last))),
-        h('span.bf-tag' + (halt ? '.halt' : ''), String(r.state || (cap === null ? 'no cap' : 'OK'))))
-    }))
-    var week = num(pick(t, 'variable_week_eur', 'variable_this_week_eur')), lastWeek = num(t.variable_last_week_eur)
-    var line = 'This week ' + eur(week === null ? sum(rows, 'spent_week_eur', 'this_week_eur') : week) + ', last week ' + eur(lastWeek === null ? sum(rows, 'spent_last_week_eur', 'last_week_eur') : lastWeek) + '.'
-    if (halted) line += ' ' + halted + (halted === 1 ? ' post is' : ' posts are') + ' at HALT: their agents and jobs stop until the week turns or hbar raises the cap.'
-    return h('div', list, BF.lines(line, 'fin-total'))
-  }
-
-  function runningView(d) {
-    var rows = d.running || []
-    if (!rows.length) return BF.empty('Nothing is running by the hour. Hourly compute never outlives a sitting.')
-    return h('ul.bf-list', rows.map(function (r) {
-      return h('li.bf-item', h('div.bf-item-main', h('p.bf-item-title', r.item || ''), h('p.bf-item-meta', [r.rate, hours(r.hours)].filter(Boolean).join(' · '))),
-        h('span.bf-item-side', eur(pick(r, 'eur_so_far', 'so_far')) + ' so far'))
-    }))
-  }
-
-  function lastView(d) {
-    var rows = d.last10 || []
-    if (!rows.length) return BF.empty('No ledger lines yet.')
-    return h('ul.bf-list', rows.map(function (r) {
-      return h('li.bf-item', h('div.bf-item-main', h('p.bf-item-title', r.item || ''),
-        h('p.bf-item-meta', [r.date, r.kind, pick(r, 'note', 'provider')].filter(Boolean).join(' · '))), h('span.bf-item-side', eur(r.eur)))
-    }))
-  }
-
-  // Harmonics are measured, never bought: the ledger carries them beside the euros, so the app only counts.
-  function harmonicsView(d) {
-    var t = d.totals || {}, rows = d.last10 || [], hm = d.harmonics
-    if (hm && typeof hm === 'object' && num(hm.rows) !== null) return BF.note('Harmonics over ' + hm.rows + ' ledger rows: ' + (num(hm.measured) || 0) + ' measured, ' + (num(hm.zero) || 0) + ' zero, ' + (num(hm.blank) || 0) + ' blank, ' + (num(hm.na) || 0) + ' n/a. Harmonics are measured, never bought, so no euro stands beside them.')
-    var total = num(t.harmonics_week), carried = rows.filter(function (r) { return num(r.harmonics) !== null || /harmonic/i.test(String(r.kind || '')) })
-    var s = total !== null ? 'Harmonics this week: ' + total + '.' : 'Harmonics: ' + carried.length + ' of the last ' + rows.length + ' lines carry a harmonics figure' + (carried.length ? ', sum ' + sum(carried, 'harmonics') : '') + '.'
-    return BF.note(s + ' Harmonics are measured, never bought, so no euro stands beside them.')
-  }
-
-  function dropZone(after) {
-    return BF.drop({ accept: '.json,application/json', title: 'Drop finance.json here', hint: 'or click to choose it; kept on this device until the next load', onFiles: function (files) {
-      files[0].text().then(function (txt) { return JSON.parse(txt) }).then(function (data) {
-        if (!shape(data)) throw new Error('shape')
-        BF.keep(KEY, { data: data, from: 'a dropped file', at: Date.now() }); after(data, 'from a dropped file')
-      }).catch(function () { BF.toast('That file is not the finance JSON (it needs fixed and variable_by_post).', true) })
+  function importZone() {
+    var last = BF.store(CUR_KEY, 'USD')
+    var cur = BF.chips({ options: CURRENCIES.map(function (c) { return { value: c, label: c } }), value: CURRENCIES.indexOf(last) >= 0 ? last : 'USD' })
+    var zone = BF.drop({ accept: '.csv,text/csv,text/plain', title: t('drop_title'), hint: t('drop_hint'), onFiles: function (files) {
+      var f = files[0]
+      f.text().then(function (txt) {
+        var r = F.importStatement(txt, cur.value, f.name)
+        if (!r.header) { BF.toast(t('no_header'), true); return }
+        var m = F.merge(state.lines, r.lines)
+        state.lines = m.lines; saveLines(); state.importing = false; draw()
+        BF.toast(t('imported', { a: m.added, d: m.duplicate, s: r.skipped }))
+      })
     } })
+    return h('div.fb-form', h('p.fb-small', t('statement_currency')), cur, zone,
+      h('div.bf-row', BF.button(t('cancel'), function () { state.importing = false; draw() }, { ghost: true, small: true })))
+  }
+  function moneyColumn(week) {
+    var lines = state.lines, pays = state.pays
+    var kids = [h('p.fb-what', t('money_what'))]
+    var wk = F.moneyWeek(lines, pays, week)
+    if (lines.length || pays.length) {
+      // One currency per line, spent beside received; never a sum across currencies.
+      function half(label, o, cls) {
+        var ks = Object.keys(o).sort()
+        return h('div.fb-half', h('p.fb-small', label), ks.length ? ks.map(function (c) { return h('p.fb-big' + cls, F.showAmount(o[c], c)) }) : h('p.fb-big.dim', '–'))
+      }
+      kids.push(h('div.fb-figure', h('p.bf-label', t('this_week')),
+        h('div.fb-halves', half(t('spent'), wk.cost, ''), half(t('received'), wk.made, '.in'))))
+    }
+    if (state.adding) kids.push(addForm())
+    else if (state.importing) kids.push(importZone())
+    else kids.push(h('div.bf-row.fb-actions', BF.button(t('add_line'), function () { state.adding = true; draw() }, { primary: true, small: true }),
+      BF.button(t('import'), function () { state.importing = true; draw() }, { ghost: true, small: true })))
+    if (!lines.length && !pays.length && !state.adding && !state.importing) kids.push(BF.empty(t('money_empty')))
+    if (lines.length) {
+      var shown = lines.slice(0, 6)
+      kids.push(h('ul.bf-list.fb-list', shown.map(function (l) {
+        return h('li.bf-item', h('div.bf-item-main', h('p.bf-item-title', l.note || '–'),
+          h('p.bf-item-meta', l.date + ' · ' + (String(l.from).indexOf('import') === 0 ? t('from_statement') : t('by_hand')))),
+        h('div.fb-side', amountSide(l.minor, l.currency),
+          h('button.fb-x', { type: 'button', title: t('remove'), 'aria-label': t('remove'), onClick: function () {
+            state.lines = state.lines.filter(function (x) { return x.id !== l.id }); saveLines(); draw()
+          } }, '×')))
+      })))
+      if (lines.length > shown.length) kids.push(h('p.fb-small', t('more', { n: lines.length - shown.length })))
+    }
+    if (pays.length) {
+      kids.push(h('p.bf-label.fb-sub', t('recorded')))
+      kids.push(h('ul.bf-list.fb-list', pays.slice(0, 6).map(function (p) {
+        var st = p.state === 'received' ? t('received_state') : t(p.state)
+        return h('li.bf-item', h('div.bf-item-main', h('p.bf-item-title', p.reason || p.pid),
+          h('p.bf-item-meta', [p.date, t(p.dir === 'out' ? 'to' : 'from', { p: p.peer }), p.rail, p.reference].filter(Boolean).join(' · '))),
+        h('div.fb-side', amountSide(p.dir === 'out' ? -p.minor : p.minor, p.currency), h('span.bf-tag.fb-state.' + p.state, st)))
+      })))
+    } else if (state.door === false) kids.push(h('p.fb-small', t('no_door')))
+    else if (state.recErr && state.recErr.code !== 'standalone') kids.push(h('p.fb-small', t('unavailable', { what: 'records', err: why(state.recErr) })))
+    if (lines.length) kids.push(h('div.bf-row.fb-actions', BF.button(t('export'), function () {
+      BF.download('finance-lines-' + F.iso(new Date()) + '.json', new Blob([JSON.stringify({ v: 1, lines: state.lines }, null, 1)], { type: 'application/json' }))
+    }, { ghost: true, small: true })))
+    return column('money', t('money'), kids)
+  }
+
+  // ---- the harmonics column ----
+  function harmonicsColumn(week) {
+    var kids = [h('p.fb-what', t('harm_what'))]
+    var hm = state.harm
+    if (!hm) {
+      kids.push(BF.empty(state.harmErr && state.harmErr.code !== 'standalone' ? t('unavailable', { what: t('harmonics'), err: why(state.harmErr) }) : t('harm_empty')))
+      if (!state.harmErr || state.harmErr.code === 'standalone') kids.push(startHarm())
+      return column('harmonics', t('harmonics'), kids)
+    }
+    var ev = hm.events || []
+    if (!ev.length && !hm.standing) { kids.push(BF.empty(t('harm_empty'))); kids.push(startHarm()); return column('harmonics', t('harmonics'), kids) }
+    kids.push(h('div.fb-figure', h('p.bf-label', t('standing')),
+      h('p.fb-big', hm.standing == null ? '–' : Number(hm.standing).toFixed(3)),
+      hm.half_life_days ? h('p.fb-small', t('half_life', { n: Math.round(hm.half_life_days) })) : null))
+    if (!ev.length) { kids.push(BF.empty(t('harm_empty'))); kids.push(startHarm()); return column('harmonics', t('harmonics'), kids) }
+    var w = F.harmonicsWeek(ev, week)
+    kids.push(h('p.fb-small', t('harm_week', { g: w.given, r: w.received })))
+    kids.push(h('ul.bf-list.fb-list', ev.slice(0, 8).map(function (e) {
+      return h('li.bf-item', h('div.bf-item-main', h('p.bf-item-title', (e.role === 'contributor' ? t('gave') : t('took')) + ' · ' + (e.peer || '').slice(0, 8)),
+        h('p.bf-item-meta', [F.dayOfEpoch(e.at), e.signed ? t('signed') : t('unsigned')].filter(Boolean).join(' · '))),
+      h('span.bf-item-side.fb-mono', t('score', { s: e.score == null ? '–' : Number(e.score).toFixed(2) })))
+    })))
+    if (ev.length > 8) kids.push(h('p.fb-small', t('more', { n: ev.length - 8 })))
+    return column('harmonics', t('harmonics'), kids)
+  }
+  function startHarm() {
+    return h('div.bf-row.fb-actions', BF.button(t('harm_start'), function () { return BF.ask('chat.ask', { text: t('harm_ask') }) }, { primary: true, small: true }))
+  }
+
+  // ---- the tokens column ----
+  function jobsTokens() {
+    var tk = state.box && state.box.data && state.box.data.tokens
+    return tk && typeof tk === 'object' && tk.this_week_rows ? tk : null
+  }
+  function tokensColumn() {
+    var kids = [h('p.fb-what', t('tok_what'))]
+    var m = state.meter, tt = m && m.totals, jobs = jobsTokens()
+    if (!tt || !tt.total_tokens) {
+      if (!jobs) {
+        kids.push(BF.empty(state.meterErr && state.meterErr.code !== 'standalone' ? t('unavailable', { what: t('tokens'), err: why(state.meterErr) }) : t('tok_empty')))
+        kids.push(h('div.bf-row.fb-actions', BF.button(t('tok_start'), function () { return BF.open('/chat') }, { primary: true, small: true })))
+      }
+    } else {
+      kids.push(h('div.fb-figure', h('p.bf-label', t('this_week')),
+        h('p.fb-big', F.showTokens(tt.total_tokens)),
+        h('p.fb-small', [F.showTokens(tt.prompt_tokens) + ' ' + t('tok_read'), F.showTokens(tt.completion_tokens) + ' ' + t('tok_written'), t('tok_calls', { n: tt.events }),
+          tt.estimated_events ? t('tok_estimated', { n: tt.estimated_events }) : ''].filter(Boolean).join(' · '))))
+      var models = (m.by_model || []).slice().sort(function (a, b) { return b.total_tokens - a.total_tokens })
+      var top = models[0] ? models[0].total_tokens : 1
+      kids.push(h('ul.bf-list.fb-list', models.slice(0, 5).map(function (x) {
+        return h('li.bf-item.fb-model', h('div.bf-item-main', h('div.bf-row.between', h('p.bf-item-title', x.model), h('span.bf-item-side.fb-mono', F.showTokens(x.total_tokens))),
+          h('div.fb-bar', h('div.fb-fill', { style: { width: Math.max(2, x.total_tokens / top * 100).toFixed(1) + '%' } }))))
+      })))
+    }
+    if (jobs) kids.push(BF.note(t('tok_jobs', { n: F.showTokens(jobs.written_sum), k: jobs.with_figure, r: jobs.this_week_rows })))
+    return column('tokens', t('tokens'), kids)
+  }
+
+  function column(id, label, kids) { return h('section.fb-col.fb-' + id, h('h2.fb-col-title', label), kids) }
+
+  // ---- the week line: cost and yield, each in its own unit ----
+  function weekLine(week) {
+    var mw = F.moneyWeek(state.lines, state.pays, week)
+    var hw = state.harm ? F.harmonicsWeek(state.harm.events, week) : null
+    var tok = (state.meter && state.meter.totals && state.meter.totals.total_tokens) || 0
+    var jobs = jobsTokens()
+    var tokCost = tok ? t('tok_cost', { n: F.showTokens(tok) }) : ''
+    if (jobs && jobs.written_sum) tokCost = (tokCost ? tokCost + ', ' : '') + t('tok_cost_jobs', { n: F.showTokens(jobs.written_sum) })
+    var cost = [F.moneyText(mw.cost) || null, t('harm_cost'), tokCost || null].filter(Boolean)
+    var made = [F.moneyText(mw.made) || null, hw && hw.given ? t('harm_made', { s: hw.given_score.toFixed(2), n: hw.given }) : null, t('tok_made')].filter(Boolean)
+    return h('div.fb-week',
+      h('p.fb-week-when', t('week_line', { from: week.from, to: week.to })),
+      h('div.fb-week-row', h('span.bf-label', t('cost')), h('p', cost.join('  ·  '))),
+      h('div.fb-week-row', h('span.bf-label', t('made')), h('p', made.join('  ·  '))))
   }
 
   // ---- the page ----
-  var root, body, foot
-  function render(d, from) {
+  var root, body, langRow, boxWrap, boxOpen = false
+  function draw() {
+    var week = F.weekOf(new Date())
     BF.clear(body)
-    var halted = (d.variable_by_post || []).filter(isHalt).length
     body.appendChild(h('div.bf-fade',
-      section('Fixed per month', fixedView(d)),
-      section('This week per post' + (halted ? ' (' + halted + ' halted)' : ''), postsView(d)),
-      section('Running compute', runningView(d)),
-      section('Last lines', lastView(d)),
-      h('div.bf-section', harmonicsView(d))))
-    BF.clear(foot)
-    var w = d.windows && d.windows.this_week
-    var gen = (d.generated_at ? 'Generated ' + BF.when(d.generated_at) + ' (' + d.generated_at + ').' : 'No generated_at in the file.') + (w ? ' Week ' + w[0] + ' to ' + w[1] + '.' : '')
-    foot.appendChild(BF.lines(gen + ' Loaded ' + from + '. Source ' + WORLD + '.', 'fin-foot'))
+      h('div.fb-cols', moneyColumn(week), harmonicsColumn(week), tokensColumn()),
+      weekLine(week)))
+    BF.clear(boxWrap)
+    if (state.box && window.FinBox) {
+      boxWrap.appendChild(h('div.bf-row', BF.button(boxOpen ? t('box_hide') : t('box'), function () { boxOpen = !boxOpen; draw() }, { ghost: true, small: true })))
+      if (boxOpen) { var el = h('div.fb-box'); window.FinBox.render(el, state.box.data, state.box.from); boxWrap.appendChild(el) }
+    }
   }
-  function renderEmpty(errs) {
-    BF.clear(body); BF.clear(foot)
-    body.appendChild(h('div.bf-stack',
-      BF.note('The finance file did not load: ' + (errs || []).join('; ') + '. Drop it below, or put a copy beside the app as brain-apps/finance/finance.json.', true),
-      dropZone(render)))
-    foot.appendChild(BF.lines('Source ' + WORLD + ', written every 10 minutes by the finance agent in the world.', 'fin-foot'))
+  function head() {
+    BF.clear(langRow)
+    langRow.appendChild(BF.chips({ options: X.LANGS.map(function (l) { return { value: l, label: X.NAMES[l] } }), value: lang, onChange: function (v) {
+      lang = X.pick(v); BF.keep(LANG_KEY, lang); document.documentElement.lang = lang; mountHead(); draw()
+    } }))
   }
-  function load() {
-    return fetchFirst(SOURCES.slice()).then(function (r) {
-      BF.keep(KEY, { data: r.data, from: r.from, at: Date.now() }); render(r.data, 'from ' + r.from)
-    }, function (errs) {
-      var kept = BF.store(KEY, null)
-      if (kept && shape(kept.data)) { render(kept.data, 'from the copy kept here ' + BF.when(kept.at) + ' (live file: ' + errs.join('; ') + ')'); return }
-      renderEmpty(errs)
-    })
+  var titleEl, subEl
+  function mountHead() {
+    titleEl.textContent = t('title')
+    BF.clear(subEl); subEl.appendChild(BF.lines(t('sub'), 'bf-sub'))
+    head()
   }
 
   BF.mount(function (el) {
     root = el
-    body = h('div'); foot = h('div')
-    var dropWrap = h('div.bf-section.bf-hidden', dropZone(function (d, from) { dropWrap.classList.add('bf-hidden'); render(d, from) }))
-    root.appendChild(h('div.bf-page',
-      h('div.bf-head', h('h1.bf-title', 'Finance'),
-        BF.lines('What the brain spends. Fixed lines per month, this week per post against its cap, compute running by the hour, the last ledger lines. It reads one file and writes nothing.', 'bf-sub')),
-      h('div.bf-row', BF.button('Refresh', load, { primary: true }), BF.button('Load a file', function () { dropWrap.classList.toggle('bf-hidden') }, { ghost: true })),
-      dropWrap, body, foot))
+    document.documentElement.lang = lang
+    titleEl = h('h1.bf-title'); subEl = h('div'); langRow = h('div.fb-lang')
+    body = h('div'); boxWrap = h('div.fb-boxwrap')
+    root.appendChild(h('div.bf-page.fb-page',
+      h('div.bf-head.fb-head', h('div', titleEl, subEl), langRow),
+      body, boxWrap))
+    mountHead()
     body.appendChild(BF.skeleton(4))
-    load()
+    readAll()
   })
 })()

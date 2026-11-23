@@ -1,15 +1,17 @@
 # Finance: brain-app manifest
-# What the brain spends, read from the world's ops/finance/finance.json: fixed lines per month, this
-# week per post against its cap (HALT states), running compute by the hour, the last ten ledger lines.
-# Read-only: no memory, no model calls, no permissions.
+# 0.2.0 (2026-11-23, FINANCE-BOARD-1): the finance board for any brain. Three columns: money (the owner's
+# own lines and statements in their currencies, kept in the app's own store, plus payments recorded through
+# the record door), harmonics (standing and signed receipts), tokens (the reasoner's meter). One week line
+# beneath, each unit on its own. One permission, ledgers.read: read-only on this brain's three ledgers.
+# No memory, no model calls. The 0.1.0 box spend stays below the board where the world's finance.json loads.
 # Schema: brainfoundry-nous api/schemas/brain-app.schema.json
 # Created: 2026-10-25
 
 dialect: brain-app/v1
 id: finance
 name: Finance
-version: 0.1.0
-description: "What the brain spends: fixed lines per month, this week per post with caps and HALT states, running compute by the hour and the last ledger lines. Read-only, from ops/finance/finance.json in the world."
+version: 0.2.0
+description: "Money, harmonics and tokens side by side: your own lines and statements in their currencies, signed exchange receipts, tokens used. Each in its own unit, never converted. Nothing leaves the brain."
 license: AGPL-3.0
 
 author:
@@ -26,6 +28,9 @@ tab:
 
 entries:
   ui_bundle: ./
+
+permissions:
+  - ledgers.read
 
 engines:
   brainfoundry-nous: ">=0.13.0"
